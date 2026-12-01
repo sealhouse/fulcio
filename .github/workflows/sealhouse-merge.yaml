@@ -10,9 +10,9 @@ jobs:
   merge:
     permissions:
       packages: write
-    uses: sealhouse/ci/.github/workflows/merge.yaml@7a8678eb851a57e70edd65c549a0a945024a8b00
+    uses: sealhouse/ci/.github/workflows/merge.yaml@1dac5a50f60247cf88f4fec77c8ef3c9eaa11ef2
     with:
-      ci-ref: 7a8678eb851a57e70edd65c549a0a945024a8b00
+      ci-ref: 1dac5a50f60247cf88f4fec77c8ef3c9eaa11ef2
       image: true
     secrets:
       dispatch-app-id: ${{ secrets.SEALHOUSE_DISPATCH_APP_ID }}
