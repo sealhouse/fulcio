@@ -10,6 +10,8 @@ jobs:
   merge:
     permissions:
       packages: write
+      # The merge lane signs the image it pushes, keylessly.
+      id-token: write
     uses: sealhouse/ci/.github/workflows/merge.yaml@1e4e727b9a040af8ca6a5bc3af43dc184fd1c2a9
     with:
       ci-ref: 1e4e727b9a040af8ca6a5bc3af43dc184fd1c2a9
