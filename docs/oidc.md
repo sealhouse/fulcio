@@ -192,6 +192,18 @@ Cloud-based Kubernetes instances can authenticate using OIDC tokens per cluster.
 * Azure
 * Google Cloud
 
+The cluster Fulcio runs in can be an issuer too. Mark its issuer `InCluster` (`in-cluster` in YAML):
+
+```yaml
+oidc-issuers:
+  in-cluster:
+    client-id: sigstore
+    type: kubernetes
+    in-cluster: true
+```
+
+Fulcio reads the issuer's discovery document and keys from the cluster's API server, using the pod's service account token and CA from `/var/run/secrets/kubernetes.io/serviceaccount`. Without an `issuer-url`, Fulcio will retrieve the issuer at startup, and does not start if it cannot be read. With one, it must match what the API server reports. Only one issuer can be in-cluster. When one is, no other issuer is sent the token or the cluster CA.
+
 ## OIDC token requirements with extracted claims
 
 Certificate background: Identities for a certificate are included in the [subject alternative name (SAN)](https://en.wikipedia.org/wiki/Subject_Alternative_Name) field. Fulcio includes email addresses and URIs in the SAN field.
