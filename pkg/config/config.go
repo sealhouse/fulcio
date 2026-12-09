@@ -16,7 +16,6 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -30,7 +29,6 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
 	"text/template"
 	"time"
@@ -153,14 +151,6 @@ type OIDCIssuer struct {
 	// This should only be set to true for trusted internal identity providers (e.g., Microsoft Entra, ADFS)
 	// that perform email verification through their own processes but don't include the email_verified claim.
 	SkipEmailVerification bool `json:"SkipEmailVerification,omitempty" yaml:"skip-email-verification,omitempty"`
-
-	// InCluster marks a kubernetes issuer as the one served by the API server
-	// of the cluster in which Fulcio runs. Its discovery document and keys are
-	// read from that API server using the pod's service account token and CA.
-	// Without an IssuerURL, it uses the issuer reported by the API server at
-	// startup. When an issuer sets InCluster, no other issuer is sent the token
-	// or the cluster CA.
-	InCluster bool `json:"InCluster,omitempty" yaml:"in-cluster,omitempty"`
 }
 
 func MetaRegex(issuer string) (*regexp.Regexp, error) {
@@ -252,10 +242,16 @@ func (fc *FulcioConfig) GetVerifier(issuerURL string, opts ...InsecureOIDCConfig
 	// If this issuer hasn't been recently used, or we have special config options, then create a new verifier
 	// and add it to the LRU cache.
 
+	client, err := httpClientForIssuer(fc, iss)
+	if err != nil {
+		log.Logger.Warnf("error building http client for issuer %q: %s", iss.IssuerURL, err)
+		return nil, false
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), defaultOIDCDiscoveryTimeout)
 	defer cancel()
 
-	provider, err := fc.newProvider(ctx, iss)
+	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), issuerURL)
 	if err != nil {
 		log.Logger.Errorf("Failed to create provider for issuer URL %q: %v", issuerURL, err)
 		return nil, false
@@ -330,9 +326,7 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 
 	_, hasK8SIssuer := fc.GetIssuer(k8sIssuerURL)
 	_, isConfiguredOIDCIssuer := fc.OIDCIssuers[iss.IssuerURL]
-	// An in-cluster issuer names the cluster's own issuer explicitly, so no
-	// issuer is trusted with the token for its type and URL alone.
-	isTrustedK8sIssuer := !fc.hasInClusterIssuer() && iss.Type == IssuerTypeKubernetes && hasK8SIssuer && (isConfiguredOIDCIssuer || iss.IssuerURL == k8sIssuerURL)
+	isTrustedK8sIssuer := iss.Type == IssuerTypeKubernetes && hasK8SIssuer && (isConfiguredOIDCIssuer || iss.IssuerURL == k8sIssuerURL)
 	if isTrustedK8sIssuer {
 		// Add the Kubernetes cluster's CA to the client's CA pool
 		certs, err := os.ReadFile(k8sCA)
@@ -395,13 +389,7 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 
 func (fc *FulcioConfig) prepare() error {
 	fc.verifiers = make(map[string][]*verifierWithConfig, len(fc.OIDCIssuers))
-	if err := fc.resolveInClusterIssuer(); err != nil {
-		return err
-	}
 	for _, iss := range fc.OIDCIssuers {
-		if _, ok := fc.verifiers[iss.IssuerURL]; ok {
-			continue
-		}
 		if err := fc.insertVerifier(iss); err != nil {
 			log.Logger.Errorf("error creating provider for issuer URL %q: %v", iss.IssuerURL, err)
 			continue
@@ -424,166 +412,24 @@ var (
 	// hence the Gosec G101 warning is a false positive and is suppressed.
 	// #nosec G101
 	k8sTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	k8sServiceCA = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	k8sIssuerURL = "https://kubernetes.default.svc"
 )
 
 func (fc *FulcioConfig) insertVerifier(iss OIDCIssuer) error {
+	client, err := httpClientForIssuer(fc, iss)
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), defaultOIDCDiscoveryTimeout)
 	defer cancel()
-	provider, err := fc.newProvider(ctx, iss)
+	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), iss.IssuerURL)
 	if err != nil {
 		return err
 	}
 	cfg := &oidc.Config{ClientID: iss.ClientID}
 	fc.verifiers[iss.IssuerURL] = []*verifierWithConfig{{provider.Verifier(cfg), cfg}}
 	return nil
-}
-
-// resolveInClusterIssuer updates an in-cluster issuer, configured without a URL,
-// with the URL reported by the cluster's API server.
-func (fc *FulcioConfig) resolveInClusterIssuer() error {
-	for key, iss := range fc.OIDCIssuers {
-		if !iss.InCluster || iss.IssuerURL != "" {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), defaultOIDCDiscoveryTimeout)
-		provider, issuerURL, err := fc.inClusterProvider(ctx, iss)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("in-cluster issuer %s: %w", key, err)
-		}
-		if _, ok := fc.OIDCIssuers[issuerURL]; ok {
-			return fmt.Errorf("in-cluster issuer %s: the cluster's issuer %s is configured separately", key, issuerURL)
-		}
-		delete(fc.OIDCIssuers, key)
-		iss.IssuerURL = issuerURL
-		fc.OIDCIssuers[issuerURL] = iss
-		cfg := &oidc.Config{ClientID: iss.ClientID}
-		fc.verifiers[issuerURL] = []*verifierWithConfig{{provider.Verifier(cfg), cfg}}
-		// Only one issuer can be in-cluster.
-		return nil
-	}
-	return nil
-}
-
-func (fc *FulcioConfig) newProvider(ctx context.Context, iss OIDCIssuer) (*oidc.Provider, error) {
-	if iss.InCluster {
-		provider, _, err := fc.inClusterProvider(ctx, iss)
-		return provider, err
-	}
-	client, err := httpClientForIssuer(fc, iss)
-	if err != nil {
-		return nil, fmt.Errorf("http client: %w", err)
-	}
-	return oidc.NewProvider(oidc.ClientContext(ctx, client), iss.IssuerURL)
-}
-
-func (fc *FulcioConfig) hasInClusterIssuer() bool {
-	for _, iss := range fc.OIDCIssuers {
-		if iss.InCluster {
-			return true
-		}
-	}
-	return false
-}
-
-// inClusterProvider reads the issuer's discovery document and keys from the
-// API server of the cluster in which Fulcio is running. It returns an OIDC
-// provider and the issuer URL.
-func (fc *FulcioConfig) inClusterProvider(ctx context.Context, iss OIDCIssuer) (*oidc.Provider, string, error) {
-	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
-	if host == "" || port == "" {
-		return nil, "", errors.New("in-cluster issuer: KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set")
-	}
-	apiServer := &url.URL{Scheme: "https", Host: net.JoinHostPort(host, port)}
-	d, err := getSafeDialer(apiServer.String(), true, fc.blockedCIDRs, fc.allowedCIDRs)
-	if err != nil {
-		return nil, "", err
-	}
-	client := noRedirectClient(&http.Client{Transport: &clusterTransport{host: apiServer.Host, dialer: d}})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiServer.JoinPath("/.well-known/openid-configuration").String(), nil)
-	if err != nil {
-		return nil, "", err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("in-cluster issuer discovery: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("in-cluster issuer discovery: %s", resp.Status)
-	}
-	var pc oidc.ProviderConfig
-	if err := json.NewDecoder(resp.Body).Decode(&pc); err != nil {
-		return nil, "", fmt.Errorf("in-cluster issuer discovery: %w", err)
-	}
-	if pc.IssuerURL == "" {
-		return nil, "", errors.New("in-cluster issuer discovery names no issuer")
-	}
-	if iss.IssuerURL != "" && pc.IssuerURL != iss.IssuerURL {
-		return nil, "", fmt.Errorf("in-cluster issuer: the cluster's issuer is %q, not %q", pc.IssuerURL, iss.IssuerURL)
-	}
-	pc.JWKSURL = apiServer.JoinPath("/openid/v1/jwks").String()
-	return pc.NewProvider(oidc.ClientContext(ctx, client)), pc.IssuerURL, nil
-}
-
-// clusterTransport sends requests only to the cluster's API server, using the
-// pod's current service account token and the cluster CA.
-type clusterTransport struct {
-	host   string
-	dialer *net.Dialer
-
-	mu        sync.Mutex
-	ca        []byte
-	transport *http.Transport
-}
-
-func (t *clusterTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Scheme != "https" || req.URL.Host != t.host {
-		return nil, fmt.Errorf("in-cluster issuer: refusing to send the service account token to %s://%s", req.URL.Scheme, req.URL.Host)
-	}
-	token, err := os.ReadFile(k8sTokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("in-cluster issuer: service account token: %w", err)
-	}
-	transport, err := t.current()
-	if err != nil {
-		return nil, err
-	}
-	req = req.Clone(req.Context())
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	return transport.RoundTrip(req)
-}
-
-// current returns a transport trusting the cluster CA as it is now.
-func (t *clusterTransport) current() (*http.Transport, error) {
-	ca, err := os.ReadFile(k8sServiceCA)
-	if err != nil {
-		return nil, fmt.Errorf("in-cluster issuer: cluster CA: %w", err)
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.transport != nil && bytes.Equal(ca, t.ca) {
-		return t.transport, nil
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
-		return nil, fmt.Errorf("in-cluster issuer: no certificate in %s", k8sServiceCA)
-	}
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return nil, errors.New("failed to initialize default http transport")
-	}
-	transport := base.Clone()
-	transport.DialContext = t.dialer.DialContext
-	transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-	if t.transport != nil {
-		t.transport.CloseIdleConnections()
-	}
-	t.ca, t.transport = ca, transport
-	return transport, nil
 }
 
 type IssuerType string
@@ -622,17 +468,7 @@ func validateConfig(conf *FulcioConfig) error {
 		return errors.New("nil config")
 	}
 
-	inCluster := 0
 	for _, issuer := range conf.OIDCIssuers {
-		if issuer.InCluster {
-			inCluster++
-			if issuer.Type != IssuerTypeKubernetes {
-				return fmt.Errorf("in-cluster issuer %s must have type kubernetes", issuer.IssuerURL)
-			}
-			if issuer.CACert != "" {
-				return fmt.Errorf("in-cluster issuer %s uses the cluster CA and cannot set CACert", issuer.IssuerURL)
-			}
-		}
 		if issuer.CACert != "" {
 			rootCAs := x509.NewCertPool()
 			if ok := rootCAs.AppendCertsFromPEM([]byte(issuer.CACert)); !ok {
@@ -715,14 +551,8 @@ func validateConfig(conf *FulcioConfig) error {
 			return errors.New("issuer missing challenge claim")
 		}
 	}
-	if inCluster > 1 {
-		return errors.New("only one issuer can be in-cluster")
-	}
 
 	for _, metaIssuer := range conf.MetaIssuers {
-		if metaIssuer.InCluster {
-			return fmt.Errorf("meta issuer %s cannot be in-cluster", metaIssuer.IssuerURL)
-		}
 		if metaIssuer.CACert != "" {
 			rootCAs := x509.NewCertPool()
 			if ok := rootCAs.AppendCertsFromPEM([]byte(metaIssuer.CACert)); !ok {
