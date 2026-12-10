@@ -8,9 +8,9 @@ permissions: {}
 
 jobs:
   pr:
-    uses: sealhouse/ci/.github/workflows/pr.yaml@67c69b524b99a52b435e7d8cb6210664440c8b72
+    uses: sealhouse/ci/.github/workflows/pr.yaml@8c1b76c74a1d82cd814da596cb6be54aa04184d4
     with:
-      ci-ref: 67c69b524b99a52b435e7d8cb6210664440c8b72
+      ci-ref: 8c1b76c74a1d82cd814da596cb6be54aa04184d4
       image: true
     secrets:
       dispatch-app-id: ${{ secrets.SEALHOUSE_DISPATCH_APP_ID }}
