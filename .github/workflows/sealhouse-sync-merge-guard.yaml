@@ -8,4 +8,4 @@ permissions: {}
 
 jobs:
   sync-merge-guard:
-    uses: sealhouse/ci/.github/workflows/sync-merge-guard.yaml@67c69b524b99a52b435e7d8cb6210664440c8b72
+    uses: sealhouse/ci/.github/workflows/sync-merge-guard.yaml@8c1b76c74a1d82cd814da596cb6be54aa04184d4
