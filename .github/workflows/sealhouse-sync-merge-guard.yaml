@@ -8,4 +8,4 @@ permissions: {}
 
 jobs:
   sync-merge-guard:
-    uses: securesign-pqc/ci/.github/workflows/sync-merge-guard.yaml@c1c80de87ad1b18aec50a6fa8b8fee9cbeb4dcf1
+    uses: securesign-pqc/ci/.github/workflows/sync-merge-guard.yaml@60ae962e36bf7a39d6cf36f5d836590aaac68396
